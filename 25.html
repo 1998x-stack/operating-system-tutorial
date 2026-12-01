@@ -237,7 +237,7 @@ protected_mode:
     ; 可以寻址4GB内存，有硬件内存保护</code></pre>
 
         <div class="highlight">
-            <p><strong>关键认知</strong>：保护模式的切换是不可逆的——一旦设置了CR0的PE位，你无法在不重启的情况下回到实模式。GDT中的每个bit都有精确的硬件语义：access byte的每个位决定段的访问权限，granularity位决定limit的单位是字节还是4KB。一个bit写错，CPU就会产生#GP异常。我当年调试GDT时，就是因为代码段描述符的 <code>db 11001111b</code> 写成了 <code>11001110b</code>（没设置32位位标志），CPU把32位代码当16位解码，结果每条指令都少读了两个字节，蹦出来的字符完全不可理喻。</p>
+            <p><strong>关键认知</strong>：保护模式的切换是不可逆的——一旦设置了CR0的PE位，你无法在不重启的情况下回到实模式。GDT中的每个bit都有精确的硬件语义：access byte的每个位决定段的访问权限；描述符高4字节的高位字节（常写作<code>11001111b</code>）里，bit7是G（limit单位：0=字节，1=4KB），bit6是D/B（代码段为1表示32位默认操作数/地址大小，为0表示16位），bit5是L（64位代码段标志），bit4是AVL，低4位是<code>limit[19:16]</code>。所以只把bit0写成0，实际是修改了limit的最高位，并不会让CPU按16位解码；真正决定32位解码的是bit6（D/B）。一个bit写错，段描述符的语义就会与预期不符。</p>
         </div>
 
         <h2 id="section-03">三、实现物理内存分配器</h2>
@@ -278,46 +278,59 @@ detect_memory:
         <p>E820返回的每个条目包含：起始地址（8字节）、长度（8字节）、类型（4字节）。类型1表示可用内存，类型2表示保留区域，类型3表示ACPI回收内存，类型4表示ACPI NVS内存。我们只使用类型1的可用内存区域。 真实实现还必须检查返回的条目长度、24-byte 扩展属性有效位（若提供）、地址范围溢出和条目数量上限；仅凭 Type=1 就直接加入空闲页分配器是不安全的。应保留内核、引导数据、MMIO、固件保留区和低端内存等区域。</p>
 
         <h3>2. 位图分配器</h3>
-        <p>最简单的物理页分配器是基于位图（bitmap）的。我们把物理内存分成4KB大小的页面（page），每个页面在位图中占1个bit：0表示空闲，1表示已分配。</p>
+        <p>最简单的物理页分配器是基于位图（bitmap）的。我们把物理内存分成4KB大小的页面（page），每个页面在位图中占1个bit：0表示空闲，1表示已分配。注意位图下标只是分配器的槽位编号，必须再用<code>page_frame[]</code>反查到真实的物理页帧号（E820 报出的区域是分散的），并且先把低端内存和不可用区域标为已占用。</p>
 
         <pre><code>// mem.c — 位图物理内存分配器
 #define PAGE_SIZE 4096
 #define MAX_PAGES  (1024 * 1024)  // 最多管理4GB内存
 
 static uint8_t bitmap[MAX_PAGES / 8];
+static uint32_t page_frame[MAX_PAGES];  // 位图下标 -> 物理页帧号
 static uint32_t total_pages;
 static uint32_t free_pages;
 
 void mem_init(uint64_t mmap_addr, uint32_t entries) {
-    // 从 E820 结果计算总页面数
+    // 先把位图全部标为已分配，再按 E820 的 Type=1 逐条释放
+    memset(bitmap, 0xFF, sizeof(bitmap));
     total_pages = 0;
     for (int i = 0; i < entries; i++) {
         mmap_entry_t *e = (mmap_entry_t *)(mmap_addr + i * 24);
-        if (e->type == 1) {  // 可用内存
-            total_pages += e->length / PAGE_SIZE;
+        if (e->type != 1) continue;
+        uint64_t base = e->base, end = e->base + e->length;
+        // 保留低端内存（实模式向量表/引导代码/BIOS 数据），从 1MB 以上开始分配
+        if (base < 0x100000) base = 0x100000;
+        for (uint64_t p = base; p + PAGE_SIZE <= end; p += PAGE_SIZE) {
+            if (total_pages >= MAX_PAGES) break;
+            uint32_t pfn = p / PAGE_SIZE;
+            page_frame[total_pages] = pfn;               // 记下真实物理页帧号
+            bitmap[total_pages / 8] &= ~(1 << (total_pages % 8));
+            total_pages++;
         }
     }
     free_pages = total_pages;
-    // 将所有位初始化为0（空闲）
-    memset(bitmap, 0, sizeof(bitmap));
 }
 
 void *page_alloc(void) {
-    // 扫描 bitmap，找到第一个空闲页
+    // 扫描 bitmap，找到第一个空闲槽位
     for (uint32_t i = 0; i < total_pages; i++) {
         if (!(bitmap[i / 8] & (1 << (i % 8)))) {
             bitmap[i / 8] |= (1 << (i % 8));
             free_pages--;
-            return (void *)(i * PAGE_SIZE);
+            return (void *)((uint64_t)page_frame[i] * PAGE_SIZE);  // 位图下标转为物理页帧号
         }
     }
     return NULL;  // 没有可用内存
 }
 
 void page_free(void *addr) {
-    uint32_t page = (uint32_t)addr / PAGE_SIZE;
-    bitmap[page / 8] &= ~(1 << (page % 8));
-    free_pages++;
+    uint32_t pfn = (uint32_t)((uint64_t)addr / PAGE_SIZE);
+    for (uint32_t i = 0; i < total_pages; i++) {
+        if (page_frame[i] == pfn) {   // 反查位图下标
+            bitmap[i / 8] &= ~(1 << (i % 8));
+            free_pages++;
+            return;
+        }
+    }
 }</code></pre>
 
         <div class="tip">

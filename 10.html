@@ -214,7 +214,7 @@ s32 my_pick_next_task(struct task_struct *prev)
             <tr><td>SCHED_DEADLINE</td><td>最早截止时间优先</td><td>使用 runtime/deadline/period 参数和 CBS 带宽服务器，按调度截止时间执行 EDF 选择；只有在 admission control 与负载假设满足时，才能讨论相应的时间预算/截止时间保证。</td></tr>
         </table>
 
-        <p>调度优先级范围：实时进程的优先级范围是0-99（数值越大优先级越高），普通进程的nice值范围是-20到19，nice值-20映射到100，nice值19映射到139——所以<strong>任何实时进程的优先级都高于所有普通进程</strong>。这意味着如果你写了一个 <code>SCHED_FIFO</code> 的死循环，它可以"饿死"所有普通进程（包括sshd和bash），让你连ssh都登不上机器——我当年干过这事，血的教训。</p>
+        <p>调度优先级范围：实时进程的优先级范围是0-99（数值越大优先级越高），普通进程的nice值范围是-20到19，nice值-20映射到100，nice值19映射到139——所以<strong>任何实时进程的优先级都高于所有普通进程</strong>。这意味着如果你写了一个 <code>SCHED_FIFO</code> 的死循环，它可以"饿死"所有普通进程（包括sshd和bash），让你连 ssh 都登不上机器。所以实验时务必留一个普通优先级的应急会话，或先为实时任务设好 CPU 时间预算。</p>
 
         <h3>PREEMPT_RT：20年的工程结晶</h3>
 
